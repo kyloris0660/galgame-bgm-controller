@@ -1,0 +1,60 @@
+name: Windows release
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: startsWith(github.event.head_commit.message, 'Release v')
+    runs-on: windows-latest
+    timeout-minutes: 20
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m pip install -r requirements-dev.txt
+      - id: check
+        shell: pwsh
+        run: |
+          $tag = "v$(python -c 'from app_gui import VERSION; print(VERSION)')"
+          if ($tag -notmatch '^v\d+\.\d+\.\d+$' -or (git log -1 --format=%s) -ne "Release $tag") {
+            throw "The release commit subject must match the application version."
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+      - run: python -m pytest -q
+      - run: python build/build.py --kind all --output dist
+      - run: python build/package_release.py dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-windows-x64
+          path: dist/upload/*
+          if-no-files-found: error
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-windows-x64
+          path: upload
+      - name: Publish the verified binaries without replacing an existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          (cd upload && sha256sum --check SHA256SUMS.txt)
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG · Galgame BGM Controller" --notes-file "docs/releases/$TAG.md" upload/*
