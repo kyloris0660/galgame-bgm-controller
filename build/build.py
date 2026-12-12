@@ -17,6 +17,7 @@ def main():
     specs = ROOT / ".artifacts" / "specs"
     specs.mkdir(parents=True, exist_ok=True)
     common = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean",
+              "--exclude-module", "numpy", "--exclude-module", "pyreadline3",
               "--icon", str(ROOT / "assets" / "app.ico"),
               "--additional-hooks-dir", str(ROOT / "build"),
               "--version-file", str(ROOT / "build" / "version_info.txt"),

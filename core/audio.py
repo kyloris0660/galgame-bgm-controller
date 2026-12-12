@@ -1,5 +1,7 @@
 """All-render-device audio control with exact-path identity and a recovery journal."""
+import ctypes
 from dataclasses import dataclass, field
+from functools import cache
 import json
 import logging
 import os
@@ -18,6 +20,29 @@ class SessionBatch:
     errors: list = field(default_factory=list)
 
 
+@cache
+def _task_mem_free():
+    free = ctypes.WinDLL("ole32").CoTaskMemFree
+    free.argtypes = [ctypes.c_void_p]
+    free.restype = None
+    return free
+
+
+def _read_id(raw_method):
+    # The pinned pycaw/comtypes LPWSTR wrappers convert these two out params
+    # to str, losing the caller-owned allocation. Get the raw pointer instead.
+    free = _task_mem_free()
+    value = ctypes.c_wchar_p()
+    try:
+        raw_method(ctypes.byref(value))
+        result = value.value
+        if not result:
+            raise ValueError("Missing Core Audio identifier")
+        return result
+    finally:
+        free(value)
+
+
 class DeviceSession:
     def __init__(self, endpoint, session):
         self.endpoint = endpoint
@@ -26,9 +51,13 @@ class DeviceSession:
     def __getattr__(self, name):
         return getattr(self.session, name)
 
+    @property
+    def InstanceIdentifier(self):
+        return _read_id(self.session._ctl._IAudioSessionControl2__com_GetSessionInstanceIdentifier)
+
 
 def scan_sessions():
-    """Rescan active output devices, including non-default outputs, every tick.
+    """Rescan active output devices when muting or restoring sessions.
 
     Polling also covers default-device switches, unplug/replug and audio-service
     restarts without retaining an invalid device enumerator.
@@ -45,17 +74,21 @@ def scan_sessions():
     for index in range(collection.GetCount()):
         try:
             device = collection.Item(index)
-            endpoint = device.GetId()
+            endpoint = _read_id(device._IMMDevice__com_GetId)
             interface = device.Activate(IAudioSessionManager2._iid_, comtypes.CLSCTX_ALL, None)
             manager = interface.QueryInterface(IAudioSessionManager2)
             sessions = manager.GetSessionEnumerator()
             # Mark complete only after this endpoint was successfully enumerated.
-            current = []
+            complete = True
             for session_index in range(sessions.GetCount()):
-                control = sessions.GetSession(session_index).QueryInterface(IAudioSessionControl2)
-                current.append(DeviceSession(endpoint, AudioSession(control)))
-            result.sessions.extend(current)
-            result.endpoints.add(endpoint)
+                try:
+                    control = sessions.GetSession(session_index).QueryInterface(IAudioSessionControl2)
+                    result.sessions.append(DeviceSession(endpoint, AudioSession(control)))
+                except Exception as exc:
+                    complete = False
+                    result.errors.append(str(exc))
+            if complete:
+                result.endpoints.add(endpoint)
         except Exception as exc:
             result.errors.append(str(exc))
     return result
@@ -88,13 +121,28 @@ class PycawAudio(AudioPort):
         self._sessions = sessions or scan_sessions
         self._owned = {}
         self._pending = {}
+        self._dirty = False
         self.journal_path = Path(journal_path) if journal_path else None
         if self.journal_path and self.journal_path.exists():
             self._pending = json.loads(self.journal_path.read_text(encoding="utf-8"))
 
+    @property
+    def has_pending(self):
+        return bool(self._pending) or self._dirty
+
     @staticmethod
-    def _key(session):
-        return json.dumps([getattr(session, "endpoint", "default"), session.InstanceIdentifier])
+    def _path(session, paths):
+        # Never keep a PID lookup across scans. Windows can recycle the PID.
+        pid = getattr(session, "ProcessId", None)
+        if pid is None:
+            process = session.Process
+            return exe_key(process.exe()) if process else ""
+        if not pid:
+            return ""
+        if pid not in paths:
+            from .windows import process_path
+            paths[pid] = exe_key(process_path(pid))
+        return paths[pid]
 
     def _save(self):
         if not self.journal_path:
@@ -114,7 +162,12 @@ class PycawAudio(AudioPort):
     def _forget(self, key):
         self._owned.pop(key, None)
         self._pending.pop(key, None)
-        self._save()
+        self._dirty = True
+
+    def _flush(self):
+        if self._dirty:
+            self._save()
+            self._dirty = False
 
     def _restore(self, key):
         session, volume = self._owned[key]
@@ -128,64 +181,99 @@ class PycawAudio(AudioPort):
 
     def set_bulk(self, mutes):
         wanted = {exe_key(exe) for exe, mute in mutes.items() if mute}
+        if not wanted and not self._pending:
+            self._flush()
+            return
         batch = self._sessions()
         if not isinstance(batch, SessionBatch):
             batch = SessionBatch(list(batch), {"default"})
-        seen = set()
+        paths, new = {}, {}
+        missing = {}
+        pending = {}
+        for key in self._pending:
+            endpoint, instance = json.loads(key)
+            pending.setdefault(endpoint, {})[instance] = key
+            missing[key] = endpoint
+        incomplete = set()
         failures = list(batch.errors)
         for session in batch.sessions:
+            endpoint = getattr(session, "endpoint", "default")
             try:
-                key = self._key(session)
-                seen.add(key)
-                process = session.Process
-                path = exe_key(process.exe()) if process else ""
-                if key in self._pending:
-                    # Refresh stale COM handles after an endpoint reconnects.
-                    self._owned[key] = (session, session.SimpleAudioVolume)
-                    if path != self._pending[key]["exe"]:
-                        continue
-                if path not in wanted:
-                    if key in self._owned:
-                        self._restore(key)
+                # A restore-only pass needn't resolve unrelated processes. On
+                # fresh endpoints, ignore unrelated apps before allocating IDs.
+                key = instance = None
+                if endpoint in pending:
+                    instance = session.InstanceIdentifier
+                    key = pending[endpoint].get(instance)
+                    missing.pop(key, None)
+                if not wanted and key is None:
                     continue
-                if session.State == 2:
+                path = self._path(session, paths)
+                if key is not None:
+                    # Only rebind a journal entry after verifying the exact
+                    # executable. A stale/mismatched handle must never be used
+                    # by restore_all, even if a device reports the same ID.
+                    if path != self._pending[key]["exe"]:
+                        if path:
+                            self._owned.pop(key, None)
+                        elif key in self._owned:
+                            self._restore(key)  # Process ended. Use verified handle.
+                        continue
+                    self._owned[key] = (session, session.SimpleAudioVolume)
+                if path not in wanted or session.State == 2:
                     if key in self._owned:
                         self._restore(key)
                     continue
                 volume = session.SimpleAudioVolume
-                if key not in self._pending:
-                    self._pending[key] = {"exe": path, "mute": bool(volume.GetMute())}
-                    try:
-                        self._save()  # Persist baseline before mutating Core Audio.
-                    except Exception:
-                        self._pending.pop(key, None)
-                        raise
-                self._owned[key] = (session, volume)
-                if not volume.GetMute():
+                muted = bool(volume.GetMute())
+                if key is None:
+                    key = json.dumps([endpoint, instance or session.InstanceIdentifier])
+                    new[key] = (session, volume, {"exe": path, "mute": muted})
+                elif not muted:
                     volume.SetMute(True, None)
             except Exception as exc:
+                incomplete.add(endpoint)
                 failures.append(str(exc))
-        for key in list(self._pending):
-            if key in seen:
-                continue
-            endpoint, _ = json.loads(key)
-            if endpoint in batch.endpoints:
-                # Restore a still-accessible old handle before pruning an ended
-                # instance; enumeration can race with session shutdown.
-                if key in self._owned:
-                    try:
-                        self._restore(key)
-                    except Exception as exc:
-                        failures.append(str(exc))
-                else:
-                    self._forget(key)
-            elif key in self._owned:
+        for key, endpoint in missing.items():
+            complete = endpoint in batch.endpoints and endpoint not in incomplete
+            if not complete and self._pending[key]["exe"] in wanted:
+                continue  # An incomplete scan is not a reason to unmute a running game.
+            # Try the verified handle even if the process exited or the device
+            # went away, but never prune a crash record after a partial scan.
+            if key in self._owned:
                 try:
                     self._restore(key)
-                except Exception:
-                    pass  # Offline endpoint: keep the baseline for reconnection.
+                except Exception as exc:
+                    if complete:
+                        failures.append(str(exc))
+            elif complete:
+                self._forget(key)
+        self._commit_new(new, failures)
         if failures:
             raise RuntimeError("部分音频设备或会话暂时不可用，将自动重试：" + failures[0])
+
+    def _commit_new(self, new, failures):
+        # Persist all baselines atomically, at most once per pass. A failed
+        # write leaves new sessions untouched and retries removals next pass.
+        removals = self._dirty
+        if new:
+            self._pending.update({key: entry for key, (_, _, entry) in new.items()})
+            self._dirty = True
+        try:
+            self._flush()
+        except Exception as exc:
+            for key in new:
+                self._pending.pop(key)
+            self._dirty = removals
+            failures.append(str(exc))
+            return
+        for key, (session, volume, entry) in new.items():
+            self._owned[key] = (session, volume)
+            if not entry["mute"]:
+                try:
+                    volume.SetMute(True, None)
+                except Exception as exc:
+                    failures.append(str(exc))
 
     def restore_all(self):
         # Rebind pending records first, including records from a previous crash.
@@ -198,6 +286,10 @@ class PycawAudio(AudioPort):
                 self._restore(key)
             except Exception:
                 log.warning("Restoration deferred until the audio device returns", exc_info=True)
+        try:
+            self._flush()
+        except Exception:
+            log.exception("Could not remove restored records from the recovery journal")
         if self._pending:
             log.warning("%s audio baselines remain in the recovery journal", len(self._pending))
 

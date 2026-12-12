@@ -86,8 +86,14 @@ class Service:
             raise RuntimeError(self.error)
 
     def tick(self):
-        targets = [exe_key(t) for t in self.cfg.get_targets()]
-        snapshot = self.focus.snapshot(targets)
+        modes = dict(self.cfg.rules())
+        targets = modes.keys()
+        with self._lock:
+            minimized = set() if self._paused else {
+                key for key, mode in modes.items()
+                if mode == MuteMode.MINIMIZED_ONLY and key not in self._paused_targets
+                and key not in self._dismissed}
+        snapshot = self.focus.snapshot(targets, minimized_targets=minimized)
         with self._lock:
             self._paused_targets.intersection_update(targets)
             self._dismissed.intersection_update(t.exe for t in snapshot.targets)
@@ -97,7 +103,7 @@ class Service:
         for target in snapshot.targets:
             controlled = target.exe not in dismissed
             paused = paused_all or target.exe in paused_targets or not controlled
-            mode = self.cfg.get_mode(target.exe)
+            mode = modes[target.exe]
             mute = not paused and should_mute(mode, target.is_foreground, target.minimized)
             states[target.exe] = GameState(target.exe, mute, paused, mode, controlled)
             if not paused:
@@ -110,6 +116,9 @@ class Service:
                 if self.on_state:
                     self.on_state(states)
                 self._last_states = states
+        # Nothing can start in an empty library. A recovery journal is still
+        # serviced even in this state (e.g. USB device temporarily offline).
+        return self.interval if modes or getattr(self.audio, "has_pending", False) else None
 
     def _report(self, error):
         if self.error != error:
@@ -121,16 +130,19 @@ class Service:
         import comtypes
         comtypes.CoInitialize()
         try:
-            while not self._stop.is_set():
+            while True:
                 self._wake.clear()
+                if self._stop.is_set():
+                    break
+                delay = self.interval
                 try:
-                    self.tick()
+                    delay = self.tick()
                     self._report(None)
                 except Exception as exc:
                     if str(exc) != self.error:
                         log.exception("Controller tick failed; retrying")
                     self._report(str(exc))
-                self._wake.wait(self.interval)
+                self._wake.wait(delay)
         finally:
             try:
                 self.audio.restore_all()

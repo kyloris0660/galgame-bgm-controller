@@ -26,6 +26,7 @@ class Config:
         else:
             data = {"selected_procs": [], "mute_mode": MuteMode.NOT_FOREGROUND.value}
         self._data = data
+        self._rules = None
 
     def read(self):
         with self._lock:
@@ -43,6 +44,7 @@ class Config:
                     os.fsync(stream.fileno())
                 os.replace(temporary, self.path)
                 self._data = copy.deepcopy(data)
+                self._rules = None
             finally:
                 if os.path.exists(temporary):
                     os.unlink(temporary)
@@ -52,12 +54,22 @@ class Config:
             return list({exe_key(e): e for e in self._data.get("selected_procs", [])
                          if isinstance(e, str) and e.strip()}.values())
 
-    def set_targets(self, exe_list):
+    def rules(self):
+        """Immutable, consistent snapshot. Rebuild only after a successful edit."""
+        with self._lock:
+            if self._rules is None:
+                self._rules = tuple((exe_key(exe), self.get_mode(exe)) for exe in self.get_targets())
+            return self._rules
+
+    def set_targets(self, exe_list, *, names=None):
         with self._lock:
             data = self.read()
             targets = {exe_key(e): e.strip() for e in exe_list if isinstance(e, str) and e.strip()}
             data["selected_procs"] = list(targets.values())
             data["apps"] = {k: v for k, v in data.get("apps", {}).items() if k in targets}
+            for key, name in (names or {}).items():
+                if key in targets:
+                    data["apps"].setdefault(key, {})["name"] = name
             self.write(data)
 
     def get_mode(self, exe=None):

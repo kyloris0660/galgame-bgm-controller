@@ -1,7 +1,6 @@
-import hashlib
-import pystray
+from functools import partial
 
-from core.icons import get_exe_icon_pil, placeholder
+from .native_tray import IconSpec, MenuItem, NativeTray
 from .theme import MODE_LABELS
 
 
@@ -12,10 +11,10 @@ def state_label(state):
 
 
 class Tray:
-    """One icon per running registered executable, plus an idle fallback."""
+    """Publish immutable icon descriptions to one shared native tray worker."""
 
     def __init__(self, on_select, on_pause, on_quit, on_mode_change, on_show,
-                 on_target_pause, get_name, icon_factory=pystray.Icon, on_target_stop=None):
+                 on_target_pause, get_name, icon_factory=NativeTray, on_target_stop=None):
         self.on_select, self.on_pause, self.on_quit = on_select, on_pause, on_quit
         self.on_mode_change, self.on_show = on_mode_change, on_show
         self.on_target_pause, self.get_name = on_target_pause, get_name
@@ -26,79 +25,60 @@ class Tray:
         self.states = {}
         self.paused = False
 
-    def _common(self):
-        item = pystray.MenuItem
-        return [
-            item("打开游戏库", self.on_show, default=True),
-            item("添加游戏…", self.on_select),
-            pystray.Menu.SEPARATOR,
-            item("继续全部" if self.paused else "暂停全部", self.on_pause),
-            item("退出全部控制器", self.on_quit),
-        ]
+    def _common(self, paused):
+        return (
+            MenuItem("打开游戏库", self.on_show, default=True),
+            MenuItem("添加游戏…", self.on_select),
+            None,
+            MenuItem("继续全部" if paused else "暂停全部", self.on_pause),
+            MenuItem("退出全部控制器", self.on_quit),
+        )
+
+    def _library(self, paused):
+        return IconSpec("Galgame BGM · 等待游戏启动", partial(self._common, paused))
+
+    def _menu(self, exe, name, state, paused):
+        toggle = None if paused else partial(self.on_target_pause, exe)
+        stop = partial(self.on_target_stop, exe) if self.on_target_stop is not None else None
+        rules = tuple(
+            MenuItem(label, partial(self.on_mode_change, mode, exe), checked=state.mode.value == mode)
+            for mode, label in MODE_LABELS.items()
+        )
+        return (
+            MenuItem(name[:60]),
+            MenuItem(state_label(state)),
+            MenuItem("继续此游戏" if state.paused else "暂停此游戏", toggle),
+            MenuItem("停止此游戏控制（本次）", stop),
+            MenuItem("静音规则", children=(*rules, MenuItem("跟随默认规则", partial(self.on_mode_change, None, exe)))),
+            None,
+            *self._common(paused),
+        )
+
+    def _game(self, exe, state, paused):
+        # Resolve names on the caller thread. The worker builds the menu only
+        # when clicked, using this snapshot even if a later sync has arrived.
+        name = self.get_name(exe)
+        return IconSpec(f"{name[:70]} · {state_label(state)}", partial(self._menu, exe, name, state, paused))
 
     def start(self):
-        if not self.icon:
-            self.icon = self.icon_factory("bgm_library", placeholder(), "Galgame BGM · 等待游戏启动",
-                                          pystray.Menu(*self._common()))
-            self.icon.run_detached()
-
-    def _menu(self, exe, state):
-        item = pystray.MenuItem
-
-        def toggle():
-            self.on_target_pause(exe)
-
-        def background():
-            self.on_mode_change("not_foreground", exe)
-
-        def minimized():
-            self.on_mode_change("minimized_only", exe)
-
-        def inherit():
-            self.on_mode_change(None, exe)
-
-        def stop_target():
-            if self.on_target_stop:
-                self.on_target_stop(exe)
-
-        return pystray.Menu(
-            item(self.get_name(exe)[:60], None, enabled=False),
-            item(state_label(state), None, enabled=False),
-            item("继续此游戏" if state.paused else "暂停此游戏", toggle, enabled=not self.paused),
-            item("停止此游戏控制（本次）", stop_target, enabled=self.on_target_stop is not None),
-            item("静音规则", pystray.Menu(
-                item(MODE_LABELS["not_foreground"], background, checked=lambda _: state.mode.value == "not_foreground"),
-                item(MODE_LABELS["minimized_only"], minimized, checked=lambda _: state.mode.value == "minimized_only"),
-                item("跟随默认规则", inherit))),
-            pystray.Menu.SEPARATOR, *self._common())
+        if self.icon is None:
+            worker = self.icon_factory(self.on_show)
+            worker.start(self._library(self.paused))
+            self.icon = worker
 
     def sync(self, states, paused=False):
-        states = {exe: state for exe, state in states.items() if state.controlled}
         self.start()
-        pause_changed = self.paused != paused
-        self.paused = paused
-        # Create replacements before removing the last reachable icon.
-        for exe, state in states.items():
-            if exe not in self.games:
-                name = "bgm_" + hashlib.sha256(exe.encode()).hexdigest()[:16]
-                icon = self.icon_factory(name, get_exe_icon_pil(exe),
-                                         f"{self.get_name(exe)[:70]} · {state_label(state)}",
-                                         self._menu(exe, state))
-                icon.run_detached()
-                self.games[exe] = icon
-            elif self.states.get(exe) != state or pause_changed:
-                icon = self.games[exe]
-                icon.title = f"{self.get_name(exe)[:70]} · {state_label(state)}"
-                icon.menu = self._menu(exe, state)
-        self.icon.visible = not bool(states)
-        self.icon.menu = pystray.Menu(*self._common())
-        for exe in set(self.games) - set(states):
-            self.games.pop(exe).stop()
-        self.states = dict(states)
+        states = {exe: state for exe, state in states.items() if state.controlled}
+        games = {
+            exe: self.games[exe] if self.paused == paused and self.states.get(exe) == state
+            else self._game(exe, state, paused)
+            for exe, state in states.items()
+        }
+        self.icon.sync(games or {"": self._library(paused)})
+        self.games, self.states, self.paused = games, states, paused
 
     def stop(self):
-        for icon in list(self.games.values()) + ([self.icon] if self.icon else []):
-            icon.stop()
-        self.games.clear()
-        self.icon = None
-        self.states.clear()
+        if self.icon is not None:
+            self.icon.stop()
+            self.icon = None
+        self.games, self.states, self.paused = {}, {}, False

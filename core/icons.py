@@ -1,9 +1,20 @@
 """Cached executable icons with deterministic GDI handle cleanup."""
 import ctypes
+from ctypes import wintypes
 from functools import lru_cache
 import os
+import struct
 
 from PIL import Image, ImageDraw
+
+
+# A 32-bit top-down DIB avoids loading MFC (win32ui), acquiring a screen
+# DC or depending on the desktop's current pixel format.
+_gdi = ctypes.WinDLL("gdi32")
+_gdi.CreateDIBSection.restype = wintypes.HBITMAP
+_gdi.CreateDIBSection.argtypes = (
+    wintypes.HDC, ctypes.c_void_p, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p),
+    wintypes.HANDLE, wintypes.DWORD)
 
 
 def placeholder(size=64):
@@ -23,41 +34,44 @@ def get_exe_icon_pil(exe_path, large=True):
         return placeholder(size)
     import win32con
     import win32gui
-    import win32ui
 
     icon = ctypes.c_void_p()
-    screen = dc = memory = bitmap = old = None
+    dc = bitmap = old = None
     try:
         result = ctypes.windll.shell32.SHDefExtractIconW(
             ctypes.c_wchar_p(exe_path), 0, 0, ctypes.byref(icon), None, size)
         if result != 0 or not icon.value:
             return placeholder(size)
-        screen = win32gui.GetDC(0)
-        dc = win32ui.CreateDCFromHandle(screen)
-        memory = dc.CreateCompatibleDC()
-        bitmap = win32ui.CreateBitmap()
-        bitmap.CreateCompatibleBitmap(dc, size, size)
-        old = memory.SelectObject(bitmap)
-        memory.FillSolidRect((0, 0, size, size), 0)
-        win32gui.DrawIconEx(memory.GetSafeHdc(), 0, 0, icon.value, size, size, 0, None, win32con.DI_NORMAL)
-        image = Image.frombytes("RGBA", (size, size), bitmap.GetBitmapBits(True), "raw", "BGRA")
+        dc = win32gui.CreateCompatibleDC(0)
+        # BITMAPINFOHEADER: negative height means row 0 is the top row.
+        header = struct.pack("<IiiHHIIiiII", 40, size, -size, 1, 32, win32con.BI_RGB, 0, 0, 0, 0, 0)
+        pixels = ctypes.c_void_p()
+        bitmap = _gdi.CreateDIBSection(dc, header, win32con.DIB_RGB_COLORS, ctypes.byref(pixels), None, 0)
+        if not bitmap or not pixels:
+            return placeholder(size)
+        old = win32gui.SelectObject(dc, bitmap)
+
+        def draw(flags, background):
+            length = size * size * 4
+            ctypes.memset(pixels, background, length)
+            win32gui.DrawIconEx(dc, 0, 0, icon.value, size, size, 0, None, flags)
+            _gdi.GdiFlush()  # Complete queued drawing before reading DIB memory.
+            return ctypes.string_at(pixels, length)
+
+        image = Image.frombytes("RGBA", (size, size), draw(win32con.DI_NORMAL, 0), "raw", "BGRA")
         if not image.getchannel("A").getextrema()[1]:
             # Older icons use an AND mask instead of an alpha channel.
-            memory.FillSolidRect((0, 0, size, size), 0xFFFFFF)
-            win32gui.DrawIconEx(memory.GetSafeHdc(), 0, 0, icon.value, size, size, 0, None, win32con.DI_MASK)
-            mask = Image.frombytes("RGB", (size, size), bitmap.GetBitmapBits(True), "raw", "BGRX").convert("L")
+            mask = Image.frombytes("RGB", (size, size), draw(win32con.DI_MASK, 255), "raw", "BGRX").convert("L")
             image.putalpha(mask.point(lambda x: 255 - x))
         return image
     except Exception:
         return placeholder(size)
     finally:
-        if old and memory:
-            memory.SelectObject(old)
+        if old:
+            win32gui.SelectObject(dc, old)
         if bitmap:
-            win32gui.DeleteObject(bitmap.GetHandle())
-        if memory:
-            memory.DeleteDC()
-        if screen:
-            win32gui.ReleaseDC(0, screen)
+            win32gui.DeleteObject(bitmap)
+        if dc:
+            win32gui.DeleteDC(dc)
         if icon.value:
             win32gui.DestroyIcon(icon.value)

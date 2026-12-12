@@ -4,7 +4,6 @@ import json
 import logging
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-import queue
 import sys
 import tkinter as tk
 from tkinter import ttk, messagebox
@@ -18,11 +17,12 @@ from core.instance import SingleInstance
 from core.paths import exe_key
 from core.service import Service
 from core.types import MuteMode
+from ui.inbox import Inbox
 from ui.picker import ProcessPicker
 from ui.tray import Tray, state_label
 from ui.theme import configure, MODE_LABELS, FONT
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 
 
 class App:
@@ -39,13 +39,17 @@ class App:
             self.root.iconbitmap(str(asset))
         self.root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
         self.root.report_callback_exception = self._callback_error
-        self.events = queue.SimpleQueue()
+        self.events = Inbox(self.root, self._drain, instance, self.show_main)
         self.states = {}
+        self._rendered = {}
+        self._status_text = None
+        self.root.bind("<Map>", self._mapped)
         self._photos = {}
         self._rows = {}
         self._picker = None
         self._closing = False
         self._error = None
+        self._tray_error = None
 
         header = ttk.Frame(self.root, padding=(28, 24, 28, 18))
         header.pack(fill="x")
@@ -107,7 +111,7 @@ class App:
         self.svc = Service(self.cfg, PycawAudio(journal_path=Path(self.cfg.path).with_suffix(".audio-state.json")), WinFocus(),
                            on_state=lambda states: self.events.put(("state", states)),
                            on_error=lambda error: self.events.put(("error", error)))
-        # No Tcl/Tk calls from the service or pystray threads.
+        # No Tcl/Tk calls from the service or native tray threads.
         def dispatch(callback):
             return lambda: self.events.put(("call", callback))
         self.tray = Tray(
@@ -125,47 +129,70 @@ class App:
         messagebox.showerror("操作未完成", str(value), parent=self.root)
 
     def start(self):
+        self.events.start()
         try:
             self.tray.start()
         except Exception as exc:
-            self._error = f"托盘启动失败：{exc}"
-            self._update_status()
-            return
+            self._tray_unavailable(exc)
         self.svc.start()
-        self._drain()
+        self._update_status()
+
+    def _tray_unavailable(self, exc):
+        # A machine without Explorer can still control audio from the visible
+        # window. Never withdraw the last working way to restore and quit.
+        self._tray_error = f"托盘不可用，关闭窗口将退出控制器。{exc}"
+        logging.getLogger(__name__).warning("%s", self._tray_error)
+        if self.root.state() == "withdrawn":
+            self.root.deiconify()
+
+    def _sync_tray(self):
+        if not self.tray.icon:
+            return
+        try:
+            self.tray.sync(self.states, self.svc.paused)
+            self._tray_error = None
+        except Exception as exc:
+            self._tray_unavailable(exc)
 
     def _drain(self):
         if self._closing:
             return
-        try:
-            if self.instance and self.instance.requested():
-                self.show_main()
-            while not self.events.empty():
-                kind, value = self.events.get()
-                if kind == "call":
-                    value()
-                    if self._closing:
-                        return
-                elif kind == "state":
-                    self.states = value
-                    self.tray.sync(value, self.svc.paused)
-                    self._refresh_targets()
-                else:
-                    self._error = value
+        while not self.events.empty():
+            kind, value = self.events.get()
+            if kind == "call":
+                value()
+                if self._closing:
+                    return
+            elif kind == "state":
+                self.states = value
+                self._sync_tray()
+                if self.root.winfo_ismapped():
+                    self._refresh_states()
+            else:
+                self._error = value
+        self._update_status()
+
+    def _mapped(self, event):
+        if event.widget is self.root and not self._closing:
+            self._refresh_states()
             self._update_status()
-        finally:
-            if not self._closing:
-                self.root.after(100, self._drain)
 
     def _update_status(self):
-        self.pause_button.config(text="继续全部" if self.svc.paused else "暂停全部")
-        self.status.config(text=self._error or (
-            "全部已暂停 · 不再自动静音" if self.svc.paused else
-            f"正在监听 {sum(s.controlled for s in self.states.values())} 个游戏 · 音频设备和新游戏会自动重新检测"))
+        if not self.root.winfo_ismapped():
+            return
+        paused = self.svc.paused
+        text = self._error or self._tray_error or ("全部已暂停 · 不再自动静音" if paused else
+            f"正在监听 {sum(s.controlled for s in self.states.values())} 个游戏 · 音频设备和新游戏会自动重新检测")
+        if self._status_text != (paused, text):
+            self.pause_button.config(text="继续全部" if paused else "暂停全部")
+            self.status.config(text=text)
+            self._status_text = (paused, text)
 
     def hide_to_tray(self):
-        if self.tray.icon:
+        if self.tray.icon and not self._tray_error:
             self.root.withdraw()
+        else:
+            self.quit()
 
     def show_main(self):
         self.root.deiconify()
@@ -189,9 +216,8 @@ class App:
         if dialog.result:
             current = {exe_key(t): t for t in self.cfg.get_targets()}
             current.update({exe_key(t): t for t in dialog.result})
-            self.cfg.set_targets(list(current.values()))
-            for exe in dialog.result:
-                self.cfg.set_name(exe, dialog.names[exe_key(exe)])
+            self.cfg.set_targets(list(current.values()), names={
+                exe_key(exe): dialog.names[exe_key(exe)] for exe in dialog.result})
             self.svc.wake()
             self._refresh_targets()
         if was_hidden:
@@ -217,9 +243,28 @@ class App:
                              values=(state_label(state) if state else "未启动", MODE_LABELS[self.cfg.get_mode(exe).value]))
             if selected and exe_key(selected) == key:
                 self.tree.selection_set(row)
+        for key in self._photos.keys() - {exe_key(exe) for exe in self._rows.values()}:
+            del self._photos[key]
+        self._rendered = self.states
+        self._update_count()
+        self.tree.yview_moveto(scroll_position)
+        self._selection_changed()
+
+    def _update_count(self):
         count = len(self._rows)
         self.counter.config(text=f"游戏库  ·  {count} 个已添加  /  {len(self.states)} 个运行中" if count else "游戏库为空 · 点击「添加游戏」开始")
-        self.tree.yview_moveto(scroll_position)
+
+    def _refresh_states(self):
+        if self._rendered == self.states:
+            return
+        for row, exe in self._rows.items():
+            key = exe_key(exe)
+            state = self.states.get(key)
+            if self._rendered.get(key) != state:
+                self.tree.set(row, "status", state_label(state) if state else "未启动")
+        if len(self._rendered) != len(self.states):
+            self._update_count()
+        self._rendered = self.states
         self._selection_changed()
 
     def _selection_changed(self, *_):
@@ -258,7 +303,7 @@ class App:
 
     def toggle_pause(self):
         self.svc.resume() if self.svc.paused else self.svc.pause()
-        self.tray.sync(self.states, self.svc.paused)
+        self._sync_tray()
         self._selection_changed()
         self._update_status()
 
@@ -273,10 +318,12 @@ class App:
             messagebox.showerror("音频恢复未完成", str(exc), parent=self.root)
             return
         self._closing = True
-        self.tray.stop()
-        if self._picker:
-            self._picker.on_cancel()
-        self.root.destroy()
+        try:
+            self.tray.stop()
+            if self._picker:
+                self._picker.on_cancel()
+        finally:
+            self.events.close(self.root.destroy)
 
 
 def main():
@@ -293,7 +340,9 @@ def main():
         from core.windows import taskbar_apps
         from core.audio import scan_sessions
         scan = scan_sessions()
+        detected = WinFocus().snapshot([exe_key(sys.executable)], minimized_targets=set())
         data = {"version": VERSION, "executable": sys.executable,
+                "own_process_detected": bool(detected.targets),
                 "taskbar_apps": len(taskbar_apps()), "audio_sessions": len(scan.sessions),
                 "audio_devices": len(scan.endpoints), "audio_errors": scan.errors}
         Path(args.diagnostics).write_text(json.dumps(data, indent=2), encoding="utf-8")
@@ -313,8 +362,14 @@ def main():
         if args.smoke_test is not None:
             app.root.after(max(1, int(args.smoke_test * 1000)), app.quit)
         app.root.mainloop()
+        if args.smoke_test is not None and (
+                not app._closing or app.svc.thread is None or app.svc.thread.is_alive()
+                or app.svc._last_states is None or app._error):
+            raise RuntimeError("隔离测试未完成服务启动与正常退出")
     except Exception as exc:
         logging.exception("Startup failed")
+        if args.smoke_test is not None:
+            raise SystemExit(1) from exc
         root = tk.Tk()
         root.withdraw()
         messagebox.showerror("Galgame BGM 启动失败", f"{exc}\n\n配置文件：{args.config}", parent=root)

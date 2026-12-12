@@ -142,3 +142,139 @@ def test_session_disappears_before_enumeration_restores_old_handle():
     audio.set_bulk({})
     assert not target.SimpleAudioVolume.muted
     assert not audio._pending
+
+
+def test_idle_foreground_and_clean_exit_never_scan(tmp_path):
+    def unexpected_scan():
+        pytest.fail("No session discovery needed")
+
+    journal = tmp_path / "audio.json"
+    audio = PycawAudio(unexpected_scan, journal)
+    audio.set_bulk({})
+    audio.set_bulk({"a.exe": False})
+    audio.restore_all()
+    assert not audio.has_pending and not journal.exists()
+
+
+def test_empty_library_recovers_old_session_then_stops_scanning(tmp_path):
+    target = session("a.exe")
+    scans = []
+    journal = tmp_path / "audio.json"
+
+    def scan():
+        scans.append(True)
+        return SessionBatch([target], {"speaker"})
+
+    PycawAudio(scan, journal).set_bulk({"a.exe": True})
+    restarted = PycawAudio(scan, journal)
+    assert restarted.has_pending
+    restarted.set_bulk({})
+    restarted.set_bulk({})
+    restarted.restore_all()
+    assert not restarted.has_pending
+    assert target.SimpleAudioVolume.writes == [True, False]
+    assert len(scans) == 2
+
+
+def test_pid_lookup_shared_only_within_one_scan(monkeypatch):
+    from core import windows
+    paths = {123: r"C:\game\Game.exe"}
+    calls = []
+
+    def resolve(pid):
+        calls.append(pid)
+        return paths[pid]
+
+    monkeypatch.setattr(windows, "process_path", resolve)
+    targets = [session("", str(i)) for i in range(3)]
+    for item in targets:
+        item.ProcessId = 123
+    audio = PycawAudio(lambda: targets)
+    audio.set_bulk({r"c:\game\game.exe": True})
+    assert calls == [123]
+    assert all(item.SimpleAudioVolume.muted for item in targets)
+    paths[123] = r"D:\other\Game.exe"
+    other = session("", "new")
+    other.ProcessId = 123
+    targets[:] = [other]
+    audio.set_bulk({r"c:\game\game.exe": True})
+    assert calls == [123, 123]
+    assert not other.SimpleAudioVolume.writes
+
+
+def test_journal_writes_once_per_transition_before_muting(tmp_path, monkeypatch):
+    targets = [session("a.exe", "first"), session("a.exe", "second")]
+    journal = tmp_path / "audio.json"
+    audio = PycawAudio(lambda: targets, journal)
+    save = audio._save
+    snapshots = []
+
+    def record():
+        save()
+        snapshots.append((json.loads(journal.read_text()),
+                          [item.SimpleAudioVolume.muted for item in targets]))
+
+    monkeypatch.setattr(audio, "_save", record)
+    audio.set_bulk({"a.exe": True})
+    audio.set_bulk({"a.exe": True})
+    assert len(snapshots) == 1 and len(snapshots[0][0]) == 2
+    assert snapshots[0][1] == [False, False]
+    assert all(item.SimpleAudioVolume.writes == [True] for item in targets)
+    audio.set_bulk({})
+    assert len(snapshots) == 2 and snapshots[1] == ({}, [False, False])
+
+
+def test_failed_removal_retries_journal_without_muting_again(tmp_path, monkeypatch):
+    target = session("a.exe")
+    audio = PycawAudio(lambda: [target], tmp_path / "audio.json")
+    audio.set_bulk({"a.exe": True})
+    with monkeypatch.context() as patch:
+        def fail():
+            raise OSError("disk full")
+
+        patch.setattr(audio, "_save", fail)
+        with pytest.raises(RuntimeError, match="disk full"):
+            audio.set_bulk({})
+    assert audio.has_pending
+    audio.set_bulk({})
+    assert not audio.has_pending and not json.loads(audio.journal_path.read_text())
+    assert target.SimpleAudioVolume.writes == [True, False]
+
+
+def test_reused_session_id_never_restores_different_executable(tmp_path):
+    original = session(r"C:\game\a.exe")
+    impostor = session(r"D:\other\a.exe", muted=True)
+    batch = SessionBatch([original], {"speaker"})
+    journal = tmp_path / "audio.json"
+    PycawAudio(lambda: batch, journal).set_bulk({r"C:\game\a.exe": True})
+    batch.sessions = [impostor]
+    restarted = PycawAudio(lambda: batch, journal)
+    restarted.restore_all()
+    assert not impostor.SimpleAudioVolume.writes and restarted.has_pending
+    batch.sessions = [original]
+    restarted.set_bulk({})
+    assert not original.SimpleAudioVolume.muted
+    assert not restarted.has_pending
+
+
+def test_failed_session_id_read_keeps_other_sessions_and_crash_record(tmp_path):
+    class Broken:
+        endpoint = "speaker"
+
+        @property
+        def InstanceIdentifier(self):
+            raise OSError("invalid session")
+
+    target = session("a.exe")
+    other = session("b.exe", "other")
+    batch = SessionBatch([target], {"speaker"})
+    journal = tmp_path / "audio.json"
+    PycawAudio(lambda: batch, journal).set_bulk({"a.exe": True})
+    restarted = PycawAudio(lambda: batch, journal)
+    batch.sessions = [Broken(), other]
+    with pytest.raises(RuntimeError, match="invalid session"):
+        restarted.set_bulk({"b.exe": True})
+    assert other.SimpleAudioVolume.muted and len(json.loads(journal.read_text())) == 2
+    batch.sessions = [target, other]
+    restarted.set_bulk({})
+    assert not target.SimpleAudioVolume.muted and not other.SimpleAudioVolume.muted
